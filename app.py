@@ -1,6 +1,6 @@
+import os
 from flask import Flask, render_template, request, redirect, session, flash
 import mysql.connector
-from mysql.connector import errorcode
 from datetime import datetime
 
 # POO y FUNCIONAL
@@ -8,24 +8,26 @@ from modelos import Usuario, Gasto, AnalizadorGastos
 from funciones import promedio_gastos
 
 app = Flask(__name__)
-app.secret_key = "clave_secreta_123"
+app.secret_key = os.environ.get("SECRET_KEY", "clave_secreta_123")
 
-DB_NAME = "ahorrosdb"
-DB_USER = "root"
-DB_PASS = "Root2003"
-DB_HOST = "localhost"
+# Configuración de base de datos dinámica
+DB_NAME = os.environ.get("MYSQLDATABASE", "ahorrosdb")
+DB_USER = os.environ.get("MYSQLUSER", "root")
+DB_PASS = os.environ.get("MYSQLPASSWORD", "Root2003")
+DB_HOST = os.environ.get("MYSQLHOST", "localhost")
+DB_PORT = int(os.environ.get("MYSQLPORT", 3306))
 
 
 def crear_base_y_tablas():
     """
-    Crea la base de datos (si no existe) y las tablas necesarias.
-    Devuelve la conexión abierta a la BD (conn).
+    Crea la base de datos (si no existe) y las tablas necesarias al iniciar la app.
     """
     # 1) conectar sin DB para crearla si hace falta
     conn = mysql.connector.connect(
         host=DB_HOST,
         user=DB_USER,
-        password=DB_PASS
+        password=DB_PASS,
+        port=DB_PORT
     )
     cur = conn.cursor()
     try:
@@ -38,12 +40,13 @@ def crear_base_y_tablas():
         cur.close()
         conn.close()
 
-    # 2) volver a conectar ya seleccionando la DB
+    # 2) volver a conectar ya seleccionando la DB para crear las tablas
     conn = mysql.connector.connect(
         host=DB_HOST,
         user=DB_USER,
         password=DB_PASS,
-        database=DB_NAME
+        database=DB_NAME,
+        port=DB_PORT
     )
     cur = conn.cursor()
     tablas = {
@@ -106,14 +109,23 @@ def crear_base_y_tablas():
 
     conn.commit()
     cur.close()
-    return conn
+    conn.close()
 
+def obtener_conexion():
+    """
+    Crea y devuelve una conexión fresca a la base de datos.
+    Debe usarse dentro de cada ruta y cerrarse al finalizar.
+    """
+    return mysql.connector.connect(
+        host=DB_HOST,
+        user=DB_USER,
+        password=DB_PASS,
+        database=DB_NAME,
+        port=DB_PORT
+    )
 
-# Crear DB y tablas al inicio y obtener conexión (global)
-db = crear_base_y_tablas()
-# cursor global que usamos en handlers (dictionary=True para dicts)
-cursor = db.cursor(dictionary=True)
-
+# Inicializar BD al arrancar la aplicación
+crear_base_y_tablas()
 
 # ===================== REGISTRO ======================
 @app.route('/registro', methods=['GET', 'POST'])
@@ -126,11 +138,17 @@ def registro():
             request.form.get('telefono', ''),
             request.form.get('dni', '')
         )
+        
+        conn = obtener_conexion()
+        cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO usuarios(nombre,correo,contrasena,telefono,dni)
             VALUES(%s,%s,%s,%s,%s)
         """, datos)
-        db.commit()
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
         flash("Usuario creado correctamente", "success")
         return redirect('/login')
 
@@ -141,11 +159,15 @@ def registro():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
+        conn = obtener_conexion()
+        cursor = conn.cursor(dictionary=True)
         cursor.execute("""
             SELECT id,nombre,correo FROM usuarios
             WHERE correo=%s AND contrasena=%s
         """, (request.form['correo'], request.form['contrasena']))
         fila = cursor.fetchone()
+        cursor.close()
+        conn.close()
 
         if fila:
             usuario = Usuario(fila['id'], fila['nombre'], fila['correo'])
@@ -171,6 +193,9 @@ def listar_gastos():
     if 'usuario_id' not in session:
         return redirect('/login')
 
+    conn = obtener_conexion()
+    cursor = conn.cursor(dictionary=True)
+    
     cursor.execute("SELECT * FROM gastos WHERE usuario_id=%s ORDER BY fecha DESC",
                    (session['usuario_id'],))
     gastos = cursor.fetchall() or []
@@ -180,6 +205,9 @@ def listar_gastos():
     total_row = cursor.fetchone()
     total = float(total_row['total']) if total_row and total_row.get('total') is not None else 0.0
 
+    cursor.close()
+    conn.close()
+
     return render_template("gastos_lista.html", gastos=gastos, total=total)
 
 
@@ -187,6 +215,9 @@ def listar_gastos():
 def registrar_gasto():
     if 'usuario_id' not in session:
         return redirect('/login')
+
+    conn = obtener_conexion()
+    cursor = conn.cursor(dictionary=True)
 
     if request.method == 'POST':
         categoria_val = request.form.get('categoria') or request.form.get('categoria_id') or ''
@@ -197,13 +228,20 @@ def registrar_gasto():
               request.form['monto'],
               categoria_val,
               request.form.get('descripcion', '')))
-        db.commit()
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
         flash("Gasto registrado", "success")
         return redirect('/gastos')
 
-    # Obtener categorías para mostrar en select (si las usas)
+    # Obtener categorías para mostrar en select
     cursor.execute("SELECT id, nombre FROM categorias ORDER BY nombre")
     categorias = cursor.fetchall() or []
+    
+    cursor.close()
+    conn.close()
+    
     return render_template("registrar_gasto.html", categorias=categorias)
 
 
@@ -212,9 +250,14 @@ def eliminar_gasto(id):
     if 'usuario_id' not in session:
         return redirect('/login')
 
+    conn = obtener_conexion()
+    cursor = conn.cursor()
     cursor.execute("DELETE FROM gastos WHERE id=%s AND usuario_id=%s",
                    (id, session['usuario_id']))
-    db.commit()
+    conn.commit()
+    cursor.close()
+    conn.close()
+    
     flash("Gasto eliminado", "danger")
     return redirect('/gastos')
 
@@ -226,13 +269,16 @@ def meta():
         return redirect('/login')
 
     mes = datetime.now().strftime('%Y-%m')
+    conn = obtener_conexion()
+    cursor = conn.cursor(dictionary=True)
 
     if request.method == 'POST':
         monto = request.form['monto_meta']
-        # si quieren, validar que monto sea float
         try:
             monto_val = float(monto)
-        except:
+        except ValueError:
+            cursor.close()
+            conn.close()
             flash("Ingrese un monto válido", "danger")
             return redirect('/meta')
 
@@ -254,12 +300,14 @@ def meta():
                 VALUES(%s,%s,%s)
             """, (session['usuario_id'], monto_val, mes))
 
-        db.commit()
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
         flash("Meta guardada", "success")
         return redirect('/estadisticas')
 
-    # si GET, mostrar la vista (tu template meta.html asumido)
-    # intentar obtener meta actual para mostrar en formulario si existe
+    # Si es GET
     cursor.execute("""
         SELECT monto_meta FROM metas_ahorro
         WHERE usuario_id=%s AND mes=%s
@@ -268,7 +316,6 @@ def meta():
     fila = cursor.fetchone()
     meta_val = float(fila['monto_meta']) if fila and fila.get('monto_meta') is not None else 0.0
 
-    # calcular ahorro real del mes para mostrar en la vista
     cursor.execute("""
         SELECT IFNULL(SUM(monto),0) AS total FROM ingresos
         WHERE usuario_id=%s AND DATE_FORMAT(fecha,'%%Y-%%m')=%s
@@ -283,6 +330,9 @@ def meta():
 
     ahorro_real = ingreso_mes - gasto_mes
     progreso = round(min(100.0, (ahorro_real / meta_val) * 100.0), 2) if meta_val > 0 else 0.0
+
+    cursor.close()
+    conn.close()
 
     return render_template("meta.html", meta=meta_val, ahorro_real=ahorro_real, progreso=progreso)
 
@@ -300,18 +350,16 @@ def estadisticas():
     anio_actual = now.year
     mes_actual = now.month
 
-    # -------------------------------
-    # Fechas para mes actual (rango)
-    # -------------------------------
     primer_dia_mes = datetime(anio_actual, mes_actual, 1)
     if mes_actual == 12:
         primer_dia_siguiente_mes = datetime(anio_actual + 1, 1, 1)
     else:
         primer_dia_siguiente_mes = datetime(anio_actual, mes_actual + 1, 1)
 
-    # -------------------------------
+    conn = obtener_conexion()
+    cursor = conn.cursor(dictionary=True)
+
     # Gastos por categoría
-    # -------------------------------
     cursor.execute("""
         SELECT categoria, IFNULL(SUM(monto),0) AS total
         FROM gastos
@@ -321,9 +369,7 @@ def estadisticas():
     """, (usuario_id,))
     gastos_categoria = cursor.fetchall() or []
 
-    # -------------------------------
-    # Totales del mes usando rango de fechas
-    # -------------------------------
+    # Totales del mes
     cursor.execute("""
         SELECT IFNULL(SUM(monto),0) AS total
         FROM ingresos
@@ -340,9 +386,7 @@ def estadisticas():
 
     ahorro_real = ingreso_mes - gasto_mes
 
-    # -------------------------------
     # Meta del mes
-    # -------------------------------
     mes_str = primer_dia_mes.strftime('%Y-%m')
     cursor.execute("""
         SELECT monto_meta FROM metas_ahorro
@@ -353,9 +397,7 @@ def estadisticas():
     meta = float(fila['monto_meta']) if fila and fila.get('monto_meta') is not None else 0.0
     progreso_meta = round(min(100.0, (ahorro_real / meta) * 100.0), 2) if meta > 0 else 0.0
 
-    # -------------------------------
     # Totales históricos
-    # -------------------------------
     cursor.execute("""
         SELECT IFNULL(SUM(monto),0) AS total
         FROM ingresos
@@ -370,9 +412,7 @@ def estadisticas():
     """, (usuario_id,))
     total_gastos = float(cursor.fetchone()['total'] or 0)
 
-    # -------------------------------
     # Totales por mes para gráficas
-    # -------------------------------
     cursor.execute("""
         SELECT MONTH(fecha) AS mes_num, IFNULL(SUM(monto),0) AS total
         FROM ingresos
@@ -389,6 +429,9 @@ def estadisticas():
     """, (usuario_id, anio_actual))
     filas_gas = cursor.fetchall() or []
 
+    cursor.close()
+    conn.close()
+
     ing_por_mes_map = {int(r['mes_num']): float(r['total']) for r in filas_ing}
     gas_por_mes_map = {int(r['mes_num']): float(r['total']) for r in filas_gas}
 
@@ -396,25 +439,15 @@ def estadisticas():
     ingresos_por_mes = [ing_por_mes_map.get(m, 0.0) for m in range(1, 13)]
     gastos_por_mes = [gas_por_mes_map.get(m, 0.0) for m in range(1, 13)]
 
-    # -------------------------------
-    # Renderizado del template
-    # -------------------------------
     return render_template(
         "estadisticas.html",
-        usuario=usuario,
-        ingreso_mes=ingreso_mes,
-        gasto_mes=gasto_mes,
-        ahorro_real=ahorro_real,
-        meta=meta,
-        progreso_meta=progreso_meta,
-        gastos_categoria=gastos_categoria,
-        total_ingresos=total_ingresos,
-        total_gastos=total_gastos,
-        month_labels=month_labels,
-        ingresos_por_mes=ingresos_por_mes,
-        gastos_por_mes=gastos_por_mes,
-        now=now
+        usuario=usuario, ingreso_mes=ingreso_mes, gasto_mes=gasto_mes,
+        ahorro_real=ahorro_real, meta=meta, progreso_meta=progreso_meta,
+        gastos_categoria=gastos_categoria, total_ingresos=total_ingresos,
+        total_gastos=total_gastos, month_labels=month_labels,
+        ingresos_por_mes=ingresos_por_mes, gastos_por_mes=gastos_por_mes, now=now
     )
+
 
 # ===================== GUARDAR META ======================
 @app.route('/guardar_meta', methods=['POST'])
@@ -422,7 +455,7 @@ def guardar_meta():
     if 'usuario_id' not in session:
         return redirect('/login')
 
-    monto = request.form.get('monto_meta')  # <-- usar .get() evita KeyError
+    monto = request.form.get('monto_meta')
     if not monto:
         flash("No se recibió el monto de la meta", "danger")
         return redirect('/meta')
@@ -434,6 +467,9 @@ def guardar_meta():
         return redirect('/meta')
 
     mes = datetime.now().strftime('%Y-%m')
+    conn = obtener_conexion()
+    cursor = conn.cursor(dictionary=True)
+    
     cursor.execute("""
         SELECT id FROM metas_ahorro
         WHERE usuario_id=%s AND mes=%s
@@ -452,9 +488,13 @@ def guardar_meta():
             VALUES(%s,%s,%s)
         """, (session['usuario_id'], monto_val, mes))
 
-    db.commit()
+    conn.commit()
+    cursor.close()
+    conn.close()
+    
     flash("Meta guardada correctamente", "success")
     return redirect('/estadisticas')
+
 
 # ===================== INGRESOS ======================
 @app.route('/ingresos/registrar', methods=['GET', 'POST'])
@@ -463,17 +503,21 @@ def registrar_ingreso():
         return redirect('/login')
 
     if request.method == 'POST':
+        conn = obtener_conexion()
+        cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO ingresos(usuario_id, monto, descripcion)
             VALUES(%s, %s, %s)
         """, (session['usuario_id'],
               request.form['monto'],
               request.form.get('descripcion', '')))
-        db.commit()
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
         flash("Ingreso registrado correctamente", "success")
         return redirect('/ingresos')
 
-    # renderiza formulario de nuevo ingreso (ingresos_nuevo.html)
     return render_template('ingresos_nuevo.html')
 
 
@@ -482,6 +526,9 @@ def listar_ingresos():
     if 'usuario_id' not in session:
         return redirect('/login')
 
+    conn = obtener_conexion()
+    cursor = conn.cursor(dictionary=True)
+    
     cursor.execute("""SELECT * FROM ingresos WHERE usuario_id=%s ORDER BY fecha DESC""",
                    (session['usuario_id'],))
     ingresos = cursor.fetchall() or []
@@ -490,6 +537,9 @@ def listar_ingresos():
                    (session['usuario_id'],))
     total_row = cursor.fetchone()
     total = float(total_row['total']) if total_row and total_row.get('total') is not None else 0.0
+
+    cursor.close()
+    conn.close()
 
     return render_template('ingresos_lista.html', ingresos=ingresos, total=total)
 
@@ -503,4 +553,5 @@ def logout():
 
 # ===================== RUN ======================
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port)
